@@ -83,7 +83,6 @@ class BlackjackGame:
         self.message = ""
         self.result = None  # 'win' | 'loss' | 'push' | 'blackjack' | 'bust' | 'mixed'
         self.dealer_revealed = False
-        self.doubled = False
         self.split_done = False  # whether a split has occurred this round
 
     # ------------------------------------------------------------------ compatibility
@@ -135,7 +134,6 @@ class BlackjackGame:
         self.message = ""
         self.result = None
         self.dealer_revealed = False
-        self.doubled = False
         self.split_done = False
         self.deck = Deck(num_decks=6)
         self.save()
@@ -145,6 +143,7 @@ class BlackjackGame:
         if amount <= 0 or amount > self.bankroll:
             return False
         self.bet = amount
+        self.bankroll -= amount  # stake goes on the table
         self.split_bet = 0
         self.player_hands = [Hand()]
         self.active_hand_index = 0
@@ -156,7 +155,6 @@ class BlackjackGame:
     def _deal_initial(self):
         self.dealer.clear()
         self.dealer_revealed = False
-        self.doubled = False
         self.split_done = False
         self.result = None
         self.message = ""
@@ -186,9 +184,7 @@ class BlackjackGame:
             return False
         if not hand.is_pair:
             return False
-        # Need enough bankroll to match the bet on the second hand
-        if self.bet * 2 > self.bankroll + self.bet:  # bet already deducted? no, bet is separate
-            return False
+        # Need enough bankroll to match the original bet on the second hand.
         return self.bankroll >= self.bet
 
     def split(self):
@@ -212,12 +208,16 @@ class BlackjackGame:
         self.player_hands = [hand1, hand2]
         self.active_hand_index = 0
         self.split_bet = self.bet  # matching bet for second hand
-        self.bankroll -= self.bet  # charge for the additional bet
+        self.bankroll -= self.bet  # stake for the additional hand
         self.split_done = True
         self.save()
 
-        # If either hand is blackjack after split, resolve immediately
-        self._check_hand_done()
+        if c1.rank == "A":
+            # Split aces each receive exactly one card and are then finished.
+            self.state = "DEALER_TURN"
+            self.dealer_revealed = True
+        else:
+            self._check_hand_done()
         return True
 
     def _check_hand_done(self):
@@ -227,17 +227,17 @@ class BlackjackGame:
             self._next_hand_or_dealer()
 
     def _next_hand_or_dealer(self):
-        """Advance to the next player hand, or to the dealer turn."""
-        if self.active_hand_index < len(self.player_hands) - 1:
+        """Advance to the next unfinished hand, or to the dealer turn."""
+        while self.active_hand_index < len(self.player_hands) - 1:
             self.active_hand_index += 1
-        else:
-            self.state = "DEALER_TURN"
-            self.dealer_revealed = True
+            hand = self.player_hands[self.active_hand_index]
+            if not (hand.is_bust or hand.total == 21):
+                return
+        self.state = "DEALER_TURN"
+        self.dealer_revealed = True
 
     # ---------------------------------------------------------------- player actions
     def player_hit(self):
-        if self.doubled:
-            return
         if self.state != "PLAYER_TURN":
             return
         hand = self.player_hands[self.active_hand_index]
@@ -252,24 +252,35 @@ class BlackjackGame:
             return
         self._next_hand_or_dealer()
 
+    @property
+    def can_double(self):
+        """True if the active hand may be doubled (first two cards, stake affordable)."""
+        if self.state != "PLAYER_TURN":
+            return False
+        hand = self.player_hands[self.active_hand_index]
+        if len(hand.cards) != 2:
+            return False
+        hand_bet = self.bet if self.active_hand_index == 0 else self.split_bet
+        return self.bankroll >= hand_bet
+
     def player_double(self):
         if self.state != "PLAYER_TURN":
             return
         hand = self.player_hands[self.active_hand_index]
         if len(hand.cards) != 2:
             return  # only on first two cards of the hand
-        total_bet = self.bet + (self.split_bet if self.active_hand_index == 1 else 0)
-        if total_bet * 2 > self.bankroll:
-            return
-        # Double the bet for this hand 
+        hand_bet = self.bet if self.active_hand_index == 0 else self.split_bet
+        if hand_bet > self.bankroll:
+            return  # cannot cover the extra stake
+        # Match the current stake, then draw exactly one card.
         if self.active_hand_index == 0:
             self.bet *= 2
         else:
             self.split_bet *= 2
-        self.doubled = True
+        self.bankroll -= hand_bet  # extra stake goes on the table
         hand.add(self.deck.draw())
         self.dealer_revealed = True
-        self._check_hand_done()
+        self._next_hand_or_dealer()
 
     # ---------------------------------------------------------------- dealer turn
     def dealer_hit_step(self):
@@ -284,7 +295,12 @@ class BlackjackGame:
 
     # ----------------------------------------------------------------- settlement
     def _resolve(self):
-        """Resolve all player hands against the dealer."""
+        """Resolve all player hands against the dealer.
+
+        Stakes are deducted from the bankroll when placed (place_bet / split /
+        double). Settlement only returns the stake plus any winnings, so a win
+        returns 2x the stake, a push returns 1x, and a loss returns nothing.
+        """
         self.state = "GAME_OVER"
         d = self.dealer.total
         db = self.dealer.is_bust
@@ -299,46 +315,48 @@ class BlackjackGame:
             hand_bet = self.bet if i == 0 else self.split_bet
             p = hand.total
             pb = hand.is_bust
-            p_bj = hand.is_blackjack
+            # A two-card 21 after a split is not a natural blackjack and pays 1:1.
+            p_bj = hand.is_blackjack and not is_split
+            label = f"Hand {i + 1}: " if is_split else ""
 
             if p_bj and d_bj:
+                self.bankroll += hand_bet  # push: return stake
                 results.append("push")
-                msg_parts.append("Hand 1: PUSH!" if is_split else "PUSH!")
-            elif p_bj and not d_bj:
-                # Blackjack after split pays 1:1 (standard casino rule)
-                win_amount = hand_bet
+                msg_parts.append(label + "PUSH!")
+            elif p_bj:
+                win_amount = hand_bet * self.BLACKJACK_PAYOUT_NUM // self.BLACKJACK_PAYOUT_DEN
+                self.bankroll += hand_bet + win_amount
                 total_profit += win_amount
-                self.bankroll += win_amount
-                results.append("win")
-                msg_parts.append("BLACKJACK!" if not is_split else f"Hand {i+1}: BLACKJACK!")
+                results.append("blackjack")
+                msg_parts.append("BLACKJACK!" if not is_split else label + "BLACKJACK!")
             elif d_bj:
                 total_profit -= hand_bet
-                self.bankroll -= hand_bet
                 results.append("loss")
-                msg_parts.append("DEALER HAS BLACKJACK! YOU LOSE." if not is_split else f"Hand {i+1}: LOSE!")
+                msg_parts.append(
+                    "DEALER HAS BLACKJACK! YOU LOSE." if not is_split else label + "LOSE!"
+                )
             elif pb:
                 total_profit -= hand_bet
-                self.bankroll -= hand_bet
                 results.append("bust")
-                msg_parts.append("YOU BUST! DEALER WINS." if not is_split else f"Hand {i+1}: BUST!")
+                msg_parts.append("YOU BUST! DEALER WINS." if not is_split else label + "BUST!")
             elif db:
+                self.bankroll += hand_bet * 2
                 total_profit += hand_bet
-                self.bankroll += hand_bet
                 results.append("win")
-                msg_parts.append("DEALER BUSTS! YOU WIN!" if not is_split else f"Hand {i+1}: WIN!")
+                msg_parts.append("DEALER BUSTS! YOU WIN!" if not is_split else label + "WIN!")
             elif p > d:
+                self.bankroll += hand_bet * 2
                 total_profit += hand_bet
-                self.bankroll += hand_bet
                 results.append("win")
-                msg_parts.append("YOU WIN!" if not is_split else f"Hand {i+1}: WIN!")
+                msg_parts.append("YOU WIN!" if not is_split else label + "WIN!")
             elif d > p:
                 total_profit -= hand_bet
-                self.bankroll -= hand_bet
                 results.append("loss")
-                msg_parts.append("DEALER WINS!" if not is_split else f"Hand {i+1}: LOSE!")
+                msg_parts.append("DEALER WINS!" if not is_split else label + "LOSE!")
             else:
+                self.bankroll += hand_bet  # push: return stake
                 results.append("push")
-                msg_parts.append("PUSH!" if not is_split else f"Hand {i+1}: PUSH!")
+                msg_parts.append("PUSH!" if not is_split else label + "PUSH!")
 
         self.net_profit += total_profit
 
@@ -375,7 +393,6 @@ class BlackjackGame:
         self.message = ""
         self.result = None
         self.dealer_revealed = False
-        self.doubled = False
         self.split_bet = 0
         self.split_done = False
         self.bet = 0

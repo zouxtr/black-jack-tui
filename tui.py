@@ -22,6 +22,7 @@ class BlackjackUI:
         self.reset_confirm = False
         self.pending_dealer_hit = False
         self.pending_resolve = False
+        self.pending_dealer_start = False
         self._init_curses()
 
     def _init_curses(self):
@@ -83,6 +84,9 @@ class BlackjackUI:
         if self.pending_dealer_hit:
             self.pending_dealer_hit = False
             self._dealer_hit_step()
+        elif self.pending_dealer_start:
+            self.pending_dealer_start = False
+            self._start_dealer_turn()
         elif self.pending_resolve:
             self.pending_resolve = False
             g._resolve()
@@ -314,8 +318,7 @@ class BlackjackUI:
             )
         elif g.state == "PLAYER_TURN":
             opts = ["[H] Hit", "[S] Stand"]
-            hand = g.player_hands[g.active_hand_index]
-            if len(hand.cards) == 2 and g.bet * 2 <= g.bankroll:
+            if g.can_double:
                 opts.append("[D] Double")
             if g.can_split:
                 opts.append("[Y] Split")
@@ -378,25 +381,38 @@ class BlackjackUI:
     def _handle_player_turn(self, key):
         g = self.game
         if key in (ord("h"), ord("H")):
+            hand_index = g.active_hand_index
+            before = len(g.player_hands[hand_index].cards)
             g.player_hit()
-            self._queue_hit_animation("player")
-            if g.state == "DEALER_TURN":
-                self._start_dealer_turn()
+            if len(g.player_hands[hand_index].cards) > before:
+                self._queue_hit_animation("player", hand_index)
+            self._maybe_start_dealer()
         elif key in (ord("s"), ord("S")):
             g.player_stand()
-            self._start_dealer_turn()
+            self._maybe_start_dealer()
         elif key in (ord("d"), ord("D")):
-            g.player_double()
-            self._queue_hit_animation("player")
-            if g.state == "DEALER_TURN":
-                self._start_dealer_turn()
+            if g.can_double:
+                hand_index = g.active_hand_index
+                g.player_double()
+                self._queue_hit_animation("player", hand_index)
+                self._maybe_start_dealer()
         elif key in (ord("y"), ord("Y")):
             if g.can_split:
                 g.split()
                 self._start_split_animations()
+                self._maybe_start_dealer()
         elif key in (ord("r"), ord("R")):
             self.reset_confirm = True
         return True
+
+    def _maybe_start_dealer(self):
+        """Begin the dealer turn once the player's hands are done."""
+        if self.game.state != "DEALER_TURN":
+            return
+        if self.anim.is_running():
+            self.pending_dealer_start = True
+        else:
+            self._start_dealer_turn()
 
     # --------------------------------------------------------------- animations
     def _start_initial_deal_animations(self):
@@ -452,7 +468,7 @@ class BlackjackUI:
                 hand_type="player", hand_index=1,
             ))
 
-    def _queue_hit_animation(self, hand_type):
+    def _queue_hit_animation(self, hand_type, hand_index=None):
         """Fly the most recently added card to its hand slot."""
         g = self.game
         L = self.layout
@@ -463,8 +479,9 @@ class BlackjackUI:
             hand = g.dealer
             hand_index = 0
         else:
-            hand = g.player_hands[g.active_hand_index]
-            hand_index = g.active_hand_index
+            if hand_index is None:
+                hand_index = g.active_hand_index
+            hand = g.player_hands[hand_index]
 
         card_index = len(hand.cards) - 1
 
@@ -482,6 +499,10 @@ class BlackjackUI:
     def _dealer_hit_step(self):
         g = self.game
         if g.state != "DEALER_TURN":
+            return
+        # Dealer stands on any 17+ or bust -- resolve without drawing.
+        if g.dealer.is_bust or g.dealer.total >= 17:
+            g._resolve()
             return
         should_continue = g.dealer_hit_step()
         self._queue_hit_animation("dealer")
