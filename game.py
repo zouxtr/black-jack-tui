@@ -236,6 +236,8 @@ class BlackjackGame:
 
     # ---------------------------------------------------------------- player actions
     def player_hit(self):
+        if self.doubled:
+            return
         if self.state != "PLAYER_TURN":
             return
         hand = self.player_hands[self.active_hand_index]
@@ -259,12 +261,11 @@ class BlackjackGame:
         total_bet = self.bet + (self.split_bet if self.active_hand_index == 1 else 0)
         if total_bet * 2 > self.bankroll:
             return
-        # Double the bet for this hand only
+        # Double the bet for this hand 
         if self.active_hand_index == 0:
             self.bet *= 2
         else:
             self.split_bet *= 2
-        self.bankroll -= total_bet  # charge the additional amount
         self.doubled = True
         hand.add(self.deck.draw())
         self.dealer_revealed = True
